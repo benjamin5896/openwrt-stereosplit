@@ -1,0 +1,26 @@
+#!/bin/sh
+# stereosplit-sender <speaker IP> <lead ms> <pcm fifo> <cmd fifo>
+# Streams the mixed PCM to an AirPlay 2 speaker at a fixed IP with cliairplay (no mDNS discovery needed).
+# Uses the RAOP-compatible AirPlay 2 flow: on the Denon it gives much lower delay than the native flow.
+IP="$1"; LEAD="$2"; PCM="$3"; CMD="$4"
+ST="$CMD.status"
+
+rm -f "$CMD" "$ST"
+mkfifo "$CMD" "$ST"
+exec 3<>"$CMD"          # keep a writer open on the command pipe
+
+start() { printf 'START_UNIX_MS=%s\nACTION=START\n' $(( $(stereosplit-ms) + LEAD )) >&3; }
+
+# controller: once connected, drop whatever piled up while connecting, then start playback LEAD ms ahead
+(
+	while IFS= read -r line; do
+		echo "$line" >&2
+		case "$line" in
+		*"[STATUS] connected"*) printf 'ACTION=FLUSH\n' >&3 ;;
+		*"[STATUS] flushed"*) start ;;
+		esac
+	done < "$ST"
+) &
+
+exec stereosplit-cliairplay --protocol airplay2-compat --timing ntp --port 7000 --volume 100 \
+	--cmdpipe "$CMD" "$IP" < "$PCM" > "$ST" 2>&1
