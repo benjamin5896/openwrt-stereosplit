@@ -1,0 +1,96 @@
+name: build
+
+on:
+  push:
+  workflow_dispatch:
+
+env:
+  OPENWRT_VERSION: "25.12.4"
+  TARGET: "ipq40xx/chromium"         # arch arm_cortex-a7_neon-vfpv4; matches /etc/openwrt_release
+  CLIAIRPLAY_REF: "v0.5.5"           # music-assistant/airplay-cli tag
+
+jobs:
+  cliairplay:
+    # Static 32-bit ARM build of the AirPlay sender (runs on any ARMv7 Linux, musl or glibc).
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Toolchains
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential git patch file qemu-user-static \
+            gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf
+
+      - name: Build cliairplay
+        run: |
+          git clone --branch "$CLIAIRPLAY_REF" --recurse-submodules https://github.com/music-assistant/airplay-cli.git
+          cd airplay-cli
+          # the bundled pre-built libraries for PLATFORM=arm are hard-float
+          make HOST=linux PLATFORM=arm CC=arm-linux-gnueabihf-gcc CXX=arm-linux-gnueabihf-g++ STATIC=1 EXTRA_LDFLAGS=-static
+          cp bin/cliairplay-linux-arm "$GITHUB_WORKSPACE/cliairplay"
+
+      - name: Check binary
+        run: |
+          file cliairplay
+          ! arm-linux-gnueabihf-readelf -d cliairplay | grep -q NEEDED     # fully static
+          qemu-arm-static ./cliairplay --check
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cliairplay-armv7
+          path: cliairplay
+
+  build:
+    needs: cliairplay
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: cliairplay-armv7
+          path: packages/stereosplit/files
+
+      - name: Host dependencies
+        run: |
+          sudo apt-get update
+          # xxd + plistutil: needed on the build host by shairport-sync's AirPlay 2 build
+          sudo apt-get install -y build-essential flex bison gawk gettext libncurses-dev libssl-dev \
+            python3-setuptools rsync unzip zlib1g-dev file wget zstd xxd libplist-utils \
+            autoconf automake libtool pkg-config
+
+      - name: Download SDK
+        run: |
+          base="https://downloads.openwrt.org/releases/${OPENWRT_VERSION}/targets/${TARGET}"
+          sdk="$(wget -qO- "$base/sha256sums" | grep -o 'openwrt-sdk-[^ *]*' | head -n1)"
+          wget -q "$base/$sdk"
+          mkdir sdk && tar -xf "$sdk" -C sdk --strip-components=1
+
+      - name: Build
+        working-directory: sdk
+        run: |
+          chmod +x "$GITHUB_WORKSPACE/packages/stereosplit/files/cliairplay"
+          echo "src-link stereosplit $GITHUB_WORKSPACE/packages" >> feeds.conf.default
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a -p stereosplit
+          make defconfig
+          echo "CONFIG_PACKAGE_stereosplit=m" >> .config
+          make defconfig
+          make package/stereosplit/compile -j"$(nproc)" V=s
+
+      - name: Collect
+        run: |
+          mkdir out
+          find sdk/bin/packages -type f -name 'stereosplit-*' \( -name '*.apk' -o -name '*.ipk' \) -exec cp {} out/ \;
+
+      - name: Release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # the release tag/name is PKG_VERSION from the Makefile; bump it there for a new release
+          ver="$(sed -n 's/^PKG_VERSION:=//p' packages/stereosplit/Makefile)"
+          gh release delete "$ver" --cleanup-tag --yes 2>/dev/null || true
+          gh release create "$ver" out/* --target "$GITHUB_SHA" --title "$ver" \
+            --notes "Built for OpenWrt ${OPENWRT_VERSION} (${TARGET}). Install: apk add --allow-untrusted ./stereosplit-*.apk"
